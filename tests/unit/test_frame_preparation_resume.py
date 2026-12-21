@@ -203,3 +203,57 @@ def test_cancel_before_ui_receives_completed_result_still_cancels():
     job.cancel()
     with pytest.raises(frame_extractor.FrameExtractionCancelled):
         job.result()
+
+
+def test_verified_range_rebuilds_zones_and_requires_same_source(tmp_path):
+    from video_model import Video
+
+    paths = ProjectPaths("clip", str(tmp_path))
+    repo = project_service.open_state(paths)
+    try:
+        repo.save_coding_setup(default_coding_setup())
+        video = Video("clip.avi", 100)
+        video.frame_rate = 25
+        assert video.number_zones == 2
+        project_service.finish_preparation(repo, video, "original", 100)
+        assert video.total_frames == 99
+        assert video.source_offset == 1
+        assert video.number_zones == len(video.touch_to_next_zone) == 1
+        assert project_service.cached_frame_count(repo, "original", 101, 25) == 100
+        assert project_service.cached_frame_count(repo, "other", 101, 25) == 101
+        assert project_service.cached_frame_count(repo, "original", 101, 30) == 101
+        assert project_service.cached_frame_count(repo, "original", 102, 25) == 102
+    finally:
+        repo.close()
+
+
+def test_shorter_range_cannot_hide_existing_labels(tmp_path, one_touch_frames):
+    from video_model import Video
+
+    repo = project_service.open_state(ProjectPaths("clip", str(tmp_path)))
+    try:
+        repo.save_coding_setup(default_coding_setup())
+        video = Video("clip.avi", 60)
+        video.frames[60] = one_touch_frames[5]
+        repo.save_frames(video.frames, 60)
+        with pytest.raises(ValueError, match="annotations"):
+            project_service.finish_preparation(repo, video, "original", 60)
+        assert repo.load_frames()[60]["LH"]["Onset"] == "OFF"
+        assert repo.load_preparation_state() != "ready"
+    finally:
+        repo.close()
+
+
+@pytest.mark.parametrize("timestamps,time_base", [
+    ([2, 2, 4], "1/25"), ([2, 3, 5], "1/25"), ([2, 3], "1/25"),
+    ([0, 1, 2], "1/25"), ([2, 3, 4], "1/1000"), ([2, 3, "N/A"], "1/25"),
+])
+def test_avi_rejects_unexplained_timing(timestamps, time_base):
+    rows = [f"#tb 0: {time_base}"] + [f"0, 0, {pts}, 1, 440, crc" for pts in timestamps]
+    with pytest.raises(ValueError):
+        frame_extractor._check_avi_timestamps(rows, 5, 3, 25, None)
+
+
+def test_multiple_leading_slots_must_explain_the_entire_difference():
+    rows = ["#tb 0: 1/25"] + [f"0, 0, {pts}, 1, 440, crc" for pts in (2, 3, 4)]
+    frame_extractor._check_avi_timestamps(rows, 5, 3, 25, None)

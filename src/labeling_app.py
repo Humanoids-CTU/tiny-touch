@@ -1754,16 +1754,14 @@ class LabelingApp(tk.Tk):
             win.wait_window()
         return update, close
 
-    def _run_frame_extraction(self, video_path, paths, mode, expected_last_frame):
-        job = FramePreparationJob(lambda **kwargs: project_service.extract_frames(
-            video_path, paths, mode, **kwargs))
+    def _run_frame_extraction(self, video_path, paths, mode, reported, fps):
+        job = FramePreparationJob(lambda **kwargs: project_service.prepare_frames(
+            video_path, paths, mode, reported, fps, **kwargs))
         self._frame_extraction_job = job
         self._frame_extraction_cancel = job.cancel_event
         try:
             self._open_progress_window("Preparing Frames", "Preparing frames...", frame_job=job)
-            job.result()
-            if not project_service.frames_ready(paths, expected_last_frame):
-                raise FrameExtractionError("The extracted frame sequence is incomplete. Resume preparation to retry.")
+            return job.result()
         finally:
             self._frame_extraction_cancel = None
             self._frame_extraction_job = None
@@ -3075,7 +3073,10 @@ class LabelingApp(tk.Tk):
                 self.pose_session = PoseProjectSession.from_repository(self.state_repo)
             self.state_repo.save_coding_setup(setup, preparation_state="ready" if ready else "draft")
             self.state_repo.set_meta(SOURCE_META, os.path.abspath(video_path))
-            self.state_repo.set_meta("source_video_sha256", fingerprint(video_path))
+            source_hash = fingerprint(video_path)
+            self.state_repo.set_meta("source_video_sha256", source_hash)
+            cached_count = project_service.cached_frame_count(
+                self.state_repo, source_hash, raw_frame_count, fps)
             self.coding_setup = setup
             # ORDERING (unchanged): the labeling timer starts BEFORE the frame
             # load so the session is already accumulating; an extraction abort
@@ -3100,8 +3101,9 @@ class LabelingApp(tk.Tk):
         # Listing the frames folder of a long video takes seconds (344k files:
         # 1-9 s), so it runs off the Tk thread behind a progress window.
         logger.debug("checking frames folder: %s", paths.frames_dir)
+        count = cached_count
         frames_complete = ready and self._run_with_progress(
-            lambda: project_service.frames_ready(paths, video.total_frames),
+            lambda: project_service.frames_ready(paths, cached_count - 1),
             title=LOAD_PROGRESS_TITLE, heading="Checking video frames...",
             status="Counting the prepared frames", thread_name="frames-check",
         )
@@ -3110,7 +3112,10 @@ class LabelingApp(tk.Tk):
             if not ready:
                 self.state_repo.set_meta("preparation_state", "preparing")
             try:
-                self._run_frame_extraction(video_path, paths, self.labeling_mode, video.total_frames)
+                count = self._run_frame_extraction(
+                    video_path, paths, self.labeling_mode, raw_frame_count, fps)
+                if cached_count != raw_frame_count and count != cached_count:
+                    raise FrameExtractionError("Frame count changed for the same verified AVI.")
             except FrameExtractionCancelled:
                 logger.info("frame extraction cancelled; saved preparation retained")
                 if self._closing:
@@ -3118,7 +3123,7 @@ class LabelingApp(tk.Tk):
                 else:
                     self._abort_load_to_clean_state()
                 return
-            except FrameExtractionError as exc:
+            except (FrameExtractionError, OSError) as exc:
                 logger.error("frame extraction failed for %s: %s", video_name, exc)
                 messagebox.showerror(
                     "Frame Extraction Failed",
@@ -3134,7 +3139,9 @@ class LabelingApp(tk.Tk):
             logger.debug("frame set is complete for %s", video_name)
 
         try:
-            self.state_repo.mark_prepared()
+            project_service.finish_preparation(
+                self.state_repo, video, source_hash, count,
+                self.pose_session.labels if annotation_type == "Pose" else None)
         except (ValueError, OSError, sqlite3.Error) as exc:
             messagebox.showerror("Preparation failed", str(exc), parent=self)
             self._abort_load_to_clean_state()

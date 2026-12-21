@@ -14,14 +14,20 @@ class Video:
     caller (probe via adapters.video_probe), frame_rate is set after probing.
     """
 
+    def set_frame_range(self, last_index, source_offset=0):
+        """Set the bounds before publication. Source slots never renumber labels."""
+        self.total_frames = last_index
+        self.source_offset = source_offset
+        self.number_zones = last_index // self.number_frames_in_zone + 1
+        self.touch_to_next_zone = [False] * self.number_zones
+
     def __init__(self, video_path, total_frames):
         self.video_path = video_path
         self.current_frame = 0  # Starting at frame 0
         self.current_frame_zone = 0
         self.number_frames_in_zone = 100
         self.video_name = None
-        self.total_frames = total_frames
-        self.number_zones = int(self.total_frames/self.number_frames_in_zone) + 1
+        self.set_frame_range(total_frames)
         self.frames_dir = None
         self.data_path_to_csv = None
         self.dots = []
@@ -41,7 +47,6 @@ class Video:
         self.is_touchLH = False
         self.is_touchRF = False
         self.is_touchLF = False
-        self.touch_to_next_zone = [False for _ in range(self.number_zones)]
         self.last_green = [(10, 10),(5, 5),(50, 50)]
         self.play = False
         self.frame_rate = None

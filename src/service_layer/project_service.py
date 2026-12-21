@@ -25,10 +25,13 @@ import shutil
 import time
 import logging
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Optional
 
-from adapters.frame_extractor import check_items_count, create_frames
+from adapters.frame_extractor import (
+    FrameExtractionError, check_items_count, create_frames, verify_avi_timing,
+)
 from adapters.sqlite_repo import (
     META_CREATED_BY_VERSION,
     META_FPS,
@@ -39,6 +42,7 @@ from domain.project import VIDEOS_DIR, ProjectPaths
 from domain.templates import TemplateState, validate_template
 
 DEFAULT_VIDEOS_DIR = VIDEOS_DIR
+AVI_TIMING_META = "verified_avi_timing_v1"
 logger = logging.getLogger(__name__)
 
 
@@ -216,10 +220,10 @@ def frames_ready(paths: ProjectPaths, total_frames: int) -> bool:
 
 
 def extract_frames(video_path: str, paths: ProjectPaths, labeling_mode: str,
-                   progress_cb=None, cancel_event=None) -> None:
+                   progress_cb=None, cancel_event=None) -> int:
     """Extract frames for the video (raises FrameExtractionError on failure).
     Reliability mode copies the original project's frames when available."""
-    create_frames(
+    return create_frames(
         video_path,
         paths.frames_dir,
         labeling_mode,
@@ -228,6 +232,56 @@ def extract_frames(video_path: str, paths: ProjectPaths, labeling_mode: str,
         original_frames_dir=paths.original.frames_dir,
         cancel_event=cancel_event,
     )
+
+
+def prepare_frames(video_path, paths, mode, reported, fps, progress_cb, cancel_event):
+    """Worker boundary. Only a verified leading gap may reduce the usable count."""
+    count = extract_frames(video_path, paths, mode, progress_cb, cancel_event)
+    if not count or not frames_ready(paths, count - 1):
+        raise FrameExtractionError("The extracted JPEG sequence is incomplete.")
+    if count != reported:
+        if not os.fspath(video_path).lower().endswith(".avi") or not 0 < count < reported:
+            raise FrameExtractionError(f"Expected {reported} frames but found {count}.")
+        if progress_cb:
+            progress_cb(0, reported, "Verifying AVI timing", 0)
+        verify_avi_timing(video_path, reported, count, fps, cancel_event)
+    return count
+
+
+def cached_frame_count(repo, fingerprint, reported, fps):
+    """Read on the repository owner thread. Never trust a stale or partial record."""
+    raw = repo.get_meta(AVI_TIMING_META)
+    if not raw:
+        return reported
+    try:
+        record = json.loads(raw)
+        count = record["count"]
+        offset = record["offset"]
+        if (record["sha256"] == fingerprint and record["fps"] == fps
+                and type(count) is int and type(offset) is int
+                and count > 0 and offset > 0 and count + offset == reported):
+            return count
+    except (ValueError, KeyError, TypeError):
+        logger.warning("Ignoring malformed AVI timing metadata")
+    return reported
+
+
+def finish_preparation(repo, video, fingerprint, count, pose_labels=None):
+    """Apply the verified range before any playback or export can see this video."""
+    offset = video.total_frames + 1 - count
+    if offset:
+        if any(frame >= count for frame in video.frames):
+            raise ValueError("Saved annotations extend beyond the verified AVI frames.")
+        if pose_labels is not None:
+            labels = pose_labels.snapshot()
+            if any(row[0] >= count for rows in (labels.events, labels.quality, labels.scales)
+                   for row in rows):
+                raise ValueError("Saved Pose labels extend beyond the verified AVI frames.")
+        video.set_frame_range(count - 1, offset)
+        repo.set_meta(AVI_TIMING_META, json.dumps({
+            "sha256": fingerprint, "count": count, "offset": offset, "fps": video.frame_rate,
+        }))
+    repo.mark_prepared()
 
 
 # === Special Zones ============================================================
@@ -283,7 +337,6 @@ class _ProjectSnapshot:
         return self.meta.get(key, default)
 
     def load_coding_setup(self):
-        import json
         from domain.coding_setup import CodingSetup
         raw = self.get_meta("coding_setup")
         if self.get_meta("annotation_type", "Touch") == "Pose":

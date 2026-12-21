@@ -379,7 +379,7 @@ JPEGs for Resume in the video library.
    trim by exact frame index after the validated saved prefix, and use passthrough
    frame timing. JPEGs publish atomically into a staging folder and move into the
    cache as completed; valid saved JPEGs, including those after a gap, stay intact.
-3. **OpenCV fallback** -- sequential `cv2.VideoCapture` decode + `cv2.imwrite`, used if ffmpeg is unavailable or fails.
+3. **OpenCV fallback** -- sequential `cv2.VideoCapture` decode + `cv2.imwrite`, used if ffmpeg is unavailable or fails. AVI decoding and write errors from FFmpeg are fatal.
 
 Resume decodes saved JPEGs before reusing them and repairs missing or truncated
 images. OpenCV decodes sequentially and skips writes for valid saved frames;
@@ -387,10 +387,20 @@ neither backend uses approximate timestamp seeking. Saved setups in `draft` or
 `preparing` resume without reopening the wizard, while Reliability still requires
 the original's actual `ready` state. Incomplete preparation always visits the
 worker, even if its file count matches. Before marking the project ready, the
-cache must contain every index from zero through the probed final frame.
-`FRAME_COUNT_TOLERANCE_PCT` controls discrepancy warnings only; it cannot approve
-missing frames. A source whose reported count disagrees with its decoded sequence
-remains incomplete and reports an error.
+cache must contain exactly the canonical JPEG indices from zero through the
+usable final frame. On AVI resume, FFmpeg processes the last saved prefix image
+again to initialize the encoder even at EOF. The saved JPEG stays in place.
+
+The usable count normally equals the probe count. For a shorter AVI sequence,
+the worker independently decodes video stream 0 with FFmpeg using the original
+timestamps and demuxer time base. One tick must equal one frame at the probed
+rate. For N JPEGs and R reported slots, the N timestamps must be exactly
+R-N through R-1 with unit durations. All other discrepancies fail preparation.
+The owner thread caches this count, source offset, FPS and source fingerprint
+in SQLite metadata. Reopening checks the folder against that verified range.
+`Video.total_frames` remains the inclusive JPEG index N-1. Only
+`Video.source_offset` records the empty slots. Annotation keys and exported
+times stay zero based, and saved labels outside the range block publication.
 
 Both extraction backends fit newly generated JPEGs into a 1920x1080 box without
 upscaling or cropping. FFmpeg evaluates the scale after autorotation; OpenCV uses

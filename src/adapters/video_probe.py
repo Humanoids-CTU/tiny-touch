@@ -16,9 +16,8 @@ logger = logging.getLogger(__name__)
 def probe(video_path):
     """Open `video_path` once and return (raw_frame_count, fps).
 
-    `raw_frame_count` is cv2's CAP_PROP_FRAME_COUNT as-is; the caller derives
-    the last frame INDEX (count - 1) for Video.total_frames, exactly as the
-    old Video.get_total_frames did.
+    `raw_frame_count` is cv2's CAP_PROP_FRAME_COUNT as-is. Preparation
+    verifies the usable range before publishing Video.total_frames.
     """
     cap = cv2.VideoCapture(video_path)
     is_opened = cap.isOpened()

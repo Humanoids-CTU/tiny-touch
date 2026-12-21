@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 _FRAME_RE = re.compile(r"^frame(\d+)\.(jpg|jpeg|png)$", re.IGNORECASE)
-FRAME_COUNT_TOLERANCE_PCT = 0.001  # probe discrepancy warning threshold only
+VIDEO_STREAM = "0:v:0"
 FFMPEG_POLL_INTERVAL_S = 0.1
 # ffmpeg is a console program: started from the windowed .exe (no console of
 # its own), Windows would open a console window for it. 0 elsewhere.
@@ -70,52 +70,41 @@ def _raise_if_cancelled(cancel_event):
 
 
 def check_items_count(folder_path, expected_count):
-    items = os.listdir(folder_path) if os.path.exists(folder_path) else []
-    total_items = len(items)
-    frame_indices = []
-    non_frame_items = []
+    """Require exactly frame0.jpg through the inclusive last index.
 
-    for name in items:
-        match = _FRAME_RE.match(name)
-        if match:
-            frame_indices.append(int(match.group(1)))
-        else:
-            non_frame_items.append(name)
-
-    frame_count = len(frame_indices)
-    expected_files = (expected_count + 1) if expected_count is not None and expected_count >= 0 else expected_count
-
-    logger.debug("Frames dir exists: %s", os.path.exists(folder_path))
-    logger.debug("Number of files in frames folder: %d", total_items)
-    logger.debug("Frame files detected: %d", frame_count)
-    if expected_files is not None:
-        logger.debug("Expected frame files: %d", expected_files)
-        logger.debug("Expected last frame index: %s", expected_count)
-    else:
-        logger.warning("Expected frame count is undefined.")
-
-    if non_frame_items:
-        sample = ", ".join(non_frame_items[:5])
-        logger.warning(
-            "Non-frame items in folder: %d (sample: %s)", len(non_frame_items), sample
-        )
-
-    if frame_indices:
-        min_idx = min(frame_indices)
-        max_idx = max(frame_indices)
-        logger.debug("Frame index range in folder: %d..%d", min_idx, max_idx)
-        if expected_count is not None and expected_count >= 0 and max_idx != expected_count:
-            logger.warning("Max frame index does not match expected last index.")
-
-    if expected_files is None:
+    Canonical names make indices unique within a directory, so an in-range
+    count proves continuity without building large sets on every reopen.
+    """
+    if expected_count is None or expected_count < 0:
         return False
-    if (frame_count != expected_files
-            or set(frame_indices) != set(range(expected_files))):
-        logger.warning(
-            "Frame file count mismatch: expected %d, found %d", expected_files, frame_count
-        )
+    count = 0
+    try:
+        with os.scandir(folder_path) as entries:
+            for entry in entries:
+                match = _FRAME_RE.fullmatch(entry.name)
+                if not match:
+                    continue
+                index = int(match.group(1))
+                if (entry.name != f"frame{index}.jpg" or index > expected_count
+                        or not entry.is_file() or entry.stat().st_size == 0):
+                    return False
+                count += 1
+    except FileNotFoundError:
         return False
-    return True
+    return count == expected_count + 1
+
+
+def _complete_jpeg(path):
+    try:
+        with Image.open(path) as image:
+            if image.format != "JPEG":
+                return False
+            image.load()
+        with open(path, "rb") as stream:
+            stream.seek(-2, os.SEEK_END)
+            return stream.read() == b"\xff\xd9"
+    except (OSError, ValueError, UnidentifiedImageError):
+        return False
 
 
 def _valid_existing_frames(frames_dir, cancel_event=None, progress_cb=None):
@@ -129,16 +118,7 @@ def _valid_existing_frames(frames_dir, cancel_event=None, progress_cb=None):
     for count, name in enumerate(names, 1):
         _raise_if_cancelled(cancel_event)
         path = os.path.join(frames_dir, name)
-        complete = False
-        try:
-            with Image.open(path) as image:
-                image.load()
-            with open(path, "rb") as stream:
-                stream.seek(-2, os.SEEK_END)
-                complete = stream.read() == b"\xff\xd9"
-        except (OSError, ValueError, UnidentifiedImageError):
-            pass
-        if complete:
+        if _complete_jpeg(path):
             valid.add(int(name[5:-4]))
         else:
             logger.info("Regenerating incomplete frame: %s", path)
@@ -169,6 +149,64 @@ def _get_ffmpeg_exe():
     except ImportError:
         pass
     return None
+
+
+def _check_avi_timestamps(rows, reported, count, fps, cancel_event):
+    """Only accept AVI with one native time-base tick per reported frame."""
+    offset = reported - count
+    seen = 0
+    time_base = None
+    for row in rows:
+        _raise_if_cancelled(cancel_event)
+        if row.startswith("#tb 0:"):
+            time_base = Fraction(row.partition(":")[2].strip())
+            if time_base <= 0 or float(1 / time_base) != fps:
+                raise ValueError("unverified AVI frame rate or time base")
+        elif not row.startswith("#"):
+            fields = row.split(",")
+            if time_base is None or len(fields) < 6 or fields[0].strip() != "0":
+                raise ValueError("missing or ambiguous frame timestamps")
+            if int(fields[2]) != offset + seen or int(fields[3]) != 1:
+                raise ValueError("missing or repeated slots cannot be explained by empty leading slots")
+            seen += 1
+    if seen != count:
+        raise ValueError(f"decoded {seen} frames but found {count} JPEGs")
+
+
+def verify_avi_timing(video_path, reported, count, fps, cancel_event=None):
+    """Decode independently, preserving demuxer timestamps before trim/setpts."""
+    _raise_if_cancelled(cancel_event)
+    exe = _get_ffmpeg_exe()
+    if not exe:
+        raise FrameExtractionError("AVI timing verification requires FFmpeg.")
+    cmd = [
+        exe, "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+        "-copyts", "-f", "avi", "-i", video_path, "-map", VIDEO_STREAM,
+        "-fps_mode", "passthrough", "-enc_time_base", "demux",
+        "-c:v", "wrapped_avframe", "-f", "framecrc", "-",
+    ]
+    # File-backed output keeps memory bounded and cancellation responsive even
+    # while the decoder is stalled or producing many diagnostics.
+    try:
+        with tempfile.TemporaryFile(mode="w+t", encoding="ascii") as rows, \
+                tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=rows,
+                                  stderr=errors, creationflags=FFMPEG_CREATION_FLAGS) as process:
+                try:
+                    while process.poll() is None:
+                        _raise_if_cancelled(cancel_event)
+                        time.sleep(FFMPEG_POLL_INTERVAL_S)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                _raise_if_cancelled(cancel_event)
+                if process.returncode or errors.tell():
+                    errors.seek(0)
+                    raise ValueError(errors.read(500).decode(errors="replace") or "decode failed")
+            rows.seek(0)
+            _check_avi_timestamps(rows, reported, count, fps, cancel_event)
+    except (OSError, ValueError, ZeroDivisionError) as exc:
+        raise FrameExtractionError(f"AVI timing verification failed: {exc}") from exc
 
 
 def _count_jpg_files(frames_dir):
@@ -203,6 +241,11 @@ def _extract_frames_ffmpeg(
     os.makedirs(frames_dir, exist_ok=True)
     valid = _valid_existing_frames(frames_dir, cancel_event, progress_cb)
     resume_from = _first_missing(valid)
+    avi = os.fspath(video_path).lower().endswith(".avi")
+    if avi and resume_from:
+        # A complete prefix can end at EOF. Give image2 one real frame to
+        # initialize its JPEG encoder. publish_frames preserves the saved copy.
+        resume_from -= 1
     # Staging keeps valid JPEGs after a gap unchanged too. image2 publishes each
     # completed JPEG atomically; the polling loop moves only missing frames.
     cap = cv2.VideoCapture(video_path)
@@ -223,14 +266,14 @@ def _extract_frames_ffmpeg(
     staging = tempfile.TemporaryDirectory(prefix=".generation-", dir=frames_dir)
     output_pattern = os.path.join(staging.name, "frame%d.jpg")
 
-    # -nostats -loglevel error: keeps stderr almost silent, so the OS pipe
-    # buffer can't fill up and deadlock ffmpeg while we poll for progress.
     cmd = [
         ffmpeg_exe,
         "-nostdin", "-y",
         "-nostats",
         "-loglevel", "error",
+        *(["-xerror", "-err_detect", "explode"] if avi else []),
         "-i", video_path,
+        *(["-map", VIDEO_STREAM] if avi else []),
         "-vf", f"trim=start_frame={resume_from},setpts=PTS-STARTPTS," + _frame_scale_filter(),
         "-fps_mode", "passthrough",
         "-q:v", "2",
@@ -327,9 +370,11 @@ def _extract_frames_ffmpeg(
         duration = time.time() - start_time
         logger.debug("ffmpeg exited rc=%s after %.1fs", rc, duration)
 
-        if rc != 0:
+        if rc != 0 or (avi and stderr_chunks):
             stderr = b"".join(stderr_chunks).decode(errors="replace")
             logger.warning("ffmpeg failed (exit %s): %s", rc, stderr[-1000:])
+            if avi:
+                raise FrameExtractionError(f"AVI decoding or JPEG writing failed: {stderr[-500:]}")
             return False
 
         logger.debug("Counting extracted frame files")
@@ -346,7 +391,9 @@ def _extract_frames_ffmpeg(
             progress_cb(frame_count, total_frames, "Generating frames", time.time() - start_time)
             _raise_if_cancelled(cancel_event)
 
-        if total_frames and abs(frame_count - total_frames) > max(1, int(total_frames * FRAME_COUNT_TOLERANCE_PCT)):
+        if count != frame_count:
+            raise FrameExtractionError("Incomplete or unexpected JPEG sequence after extraction.")
+        if total_frames and frame_count != total_frames:
             logger.warning(
                 "ffmpeg generated %d frames, but expected %d.", frame_count, total_frames
             )
@@ -512,6 +559,7 @@ def create_frames(
                     sample,
                 )
             total_files = len(frame_files)
+            avi = os.fspath(video_path).lower().endswith(".avi")
             start_time = time.time()
             last_progress_ts = 0.0
             for index, filename in enumerate(frame_files):
@@ -521,6 +569,8 @@ def create_frames(
                 try:
                     match = re.fullmatch(r"frame(\d+)\.jpg", filename)
                     if match is None or int(match.group(1)) not in valid:
+                        if avi and not _complete_jpeg(src):
+                            raise FrameExtractionError(f"Original project has an incomplete JPEG: {filename}")
                         temporary_path = os.path.join(frames_dir, ".copy-" + filename)
                         shutil.copy2(src, temporary_path)
                         os.replace(temporary_path, dst)
@@ -562,9 +612,11 @@ def create_frames(
             logger.warning("Falling back to OpenCV extraction.")
             opencv_args = (video_path, frames_dir, progress_cb, progress_interval_s)
             if cancel_event is None:
-                _extract_frames_opencv(*opencv_args)
+                decoded = _extract_frames_opencv(*opencv_args)
             else:
-                _extract_frames_opencv(*opencv_args, cancel_event=cancel_event)
+                decoded = _extract_frames_opencv(*opencv_args, cancel_event=cancel_event)
+            if decoded != _count_jpg_files(frames_dir):
+                raise FrameExtractionError("Decoded frame count differs from the saved JPEGs.")
     except FrameExtractionError:
         raise
     except Exception as exc:
@@ -574,7 +626,7 @@ def create_frames(
 
     # Recount after extraction so the guard covers BOTH the ffmpeg and OpenCV
     # paths uniformly. A genuinely empty folder is a hard failure (rule 0:
-    # never fail silently); a non-zero-but-below-tolerance result stays a WARN.
+    # never fail silently). The service verifies any probe discrepancy.
     _raise_if_cancelled(cancel_event)
     frame_count = _count_jpg_files(frames_dir)
     if frame_count == 0:

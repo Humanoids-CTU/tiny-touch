@@ -1,4 +1,7 @@
-"""Real load/publish routing and repositories with no Tk or frame workers."""
+"""Real load/publish routing and repositories with a display-free Tk harness."""
+import csv
+from pathlib import Path
+from zipfile import ZipFile
 from types import SimpleNamespace
 
 import pytest
@@ -181,3 +184,173 @@ def test_cancel_pose_setup_keeps_active_project_and_creates_no_database(tmp_path
     LabelingApp._load_video_flow(app)
     assert vars(app) == before
     assert not tmp_path.joinpath("data").exists()
+
+
+def synthetic_clip(tmp_path, name):
+    with ZipFile(Path(__file__).with_name("synthetic_avi.zip")) as clips:
+        return clips.extract(name + ".avi", tmp_path)
+
+
+@pytest.fixture
+def avi_app(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(project_service, "DEFAULT_VIDEOS_DIR", str(tmp_path / "videos"))
+    probe = labeling_app.video_probe.probe
+    app = load_app(monkeypatch)
+    monkeypatch.setattr(labeling_app.video_probe, "probe", probe)
+    monkeypatch.setattr(labeling_app, "configure_video", lambda app, setup, **kw: setup)
+    errors = []
+    monkeypatch.setattr(labeling_app.messagebox, "showerror", lambda title, msg, **kw: errors.append(msg))
+    app._abort_load_to_clean_state = lambda: LabelingApp._close_state_repo(app)
+    app._run_frame_extraction = lambda *args: LabelingApp._run_frame_extraction(app, *args)
+
+    def prepare(*args, frame_job):
+        frame_job.start()
+        frame_job.thread.join(20)
+        assert not frame_job.thread.is_alive()
+
+    app._open_progress_window = prepare
+    monkeypatch.setattr(labeling_app, "configure_pose_video", lambda app, setup, **kw: setup)
+    try:
+        yield app, errors
+    finally:
+        LabelingApp._close_state_repo(app)
+
+
+@pytest.mark.parametrize("name,last", [
+    ("control", 60), ("leading-empty", 59), ("internal-gap", None),
+])
+def test_synthetic_avi_preparation(tmp_path, monkeypatch, name, last, one_touch_frames, avi_app):
+    """The supplied DV clips differ only in which video slot is empty."""
+    from domain.playback import compute_play_step
+    from service_layer import save_service
+
+    app, errors = avi_app
+    source = synthetic_clip(tmp_path, name)
+    paths = project_service.prepare_project(name, "Normal", "Touch")
+    entry = SimpleNamespace(source=source, paths=paths)
+    LabelingApp._load_video_flow(app, entry)
+    if last is None:
+        assert app.video is None
+        assert "timing" in errors[0].lower()
+        assert project_service.can_resume_preparation(paths)
+        return
+    assert not errors
+    video = app.video
+    assert video.total_frames == last
+    assert video.source_offset == 60 - last
+    assert compute_play_step(last - 1, video.total_frames, 1) == (last, False)
+    assert compute_play_step(last, video.total_frames, 1) == (last, True)
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "frame_buffer", {last - 1, last})
+        assert LabelingApp._play_window_buffered(app, last - 1, 1)
+    folder = Path(paths.frames_dir)
+    assert (folder / f"frame{last}.jpg").is_file()
+    assert not (folder / f"frame{last+1}.jpg").exists()
+    video.frames[last] = one_touch_frames[5]
+    video.frames[last]["Note"] = "final"
+    video.frames[last]["Changed"] = True
+    save_service.persist_state(app.state_repo, last, video.frames)
+    app.state_repo.save_last_position(last, last)
+    metadata = save_service.MetadataInputs(video.program_version, name, "Normal",
+                                           None, None, None, None, template=app.template)
+    save_service.run_export(video.frames, paths, video.frame_rate, metadata, video.total_frames)
+    with open(paths.export_csv, encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == last + 1
+    assert rows[-1]["Frame"] == str(last)
+    assert rows[-1]["Note"] == "final"
+    assert rows[-1]["Channel2_Onset"] == "OFF"
+    assert rows[0]["Time_ms"] == "0.000"
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "_run_frame_extraction", lambda *a: pytest.fail("unnecessary decode"))
+        LabelingApp._load_video_flow(app, entry)
+    assert app.video.current_frame == app.video.total_frames == last
+    assert app.video.source_offset == 60 - last
+    assert app.video.frames[last]["LH"]["Onset"] == "OFF"
+    (folder / "frame30.jpg").unlink()
+    LabelingApp._load_video_flow(app, entry)
+    assert not errors
+    assert (folder / "frame30.jpg").is_file()
+    assert app.video.total_frames == last
+    if name == "leading-empty":
+        (folder / "frame60.jpg").write_bytes((folder / "frame59.jpg").read_bytes())
+        LabelingApp._load_video_flow(app, entry)
+        assert app.video is None
+        assert errors
+
+
+def test_synthetic_pose_and_reliability_keep_final_label(tmp_path, avi_app):
+    from service_layer.save_service import SaveOutcome
+
+    app, errors = avi_app
+    source = synthetic_clip(tmp_path, "leading-empty")
+    app._current_video_time_s = lambda: 10
+    app._run_export_with_progress = lambda work: work()
+    app._save_pose_workspace = lambda: LabelingApp._save_pose_workspace(app)
+    app._publish_pose_export = lambda: LabelingApp._publish_pose_export(app)
+    for mode in ("Normal", "Reliability"):
+        paths = project_service.prepare_project("leading-empty", mode, "Pose")
+        entry = SimpleNamespace(source=source, paths=paths)
+        LabelingApp._load_video_flow(app, entry)
+        assert not errors
+        assert app.video.total_frames == 59
+        assert app.video.source_offset == 1
+        app.video.current_frame = 59
+        app.pose_session.labels.set_quality(59, 0.75, displayed_frame=59)
+        assert LabelingApp.save_data(app) is SaveOutcome.SAVED
+        with open(paths.pose_export_csv, encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 60
+        assert rows[-1]["Quality"] == "0.75"
+        LabelingApp._load_video_flow(app, entry)
+        assert not errors
+        assert app.video.current_frame == 59
+        assert app.pose_session.labels.quality(59) == 0.75
+
+
+@pytest.mark.parametrize("name", ["leading-empty", "internal-gap"])
+def test_synthetic_avi_cancel_and_retry_complete_prefix(tmp_path, name):
+    from threading import Event
+    from adapters import frame_extractor, video_probe
+
+    source = synthetic_clip(tmp_path, name)
+    paths = ProjectPaths(name, str(tmp_path))
+    reported, fps = video_probe.probe(source)
+    cancel = Event()
+
+    def progress(done, total, stage, elapsed):
+        if stage == "Verifying AVI timing":
+            cancel.set()
+
+    with pytest.raises(frame_extractor.FrameExtractionCancelled):
+        project_service.prepare_frames(source, paths, "Normal", reported, fps, progress, cancel)
+    assert project_service.frames_ready(paths, 59)
+    prefix = Path(paths.frames_dir) / "frame0.jpg"
+    stamp = prefix.stat().st_mtime_ns
+    cancel.clear()
+
+    def retry():
+        return project_service.prepare_frames(source, paths, "Normal", reported, fps,
+                                              lambda *args: None, cancel)
+
+    if name == "leading-empty":
+        assert retry() == 60
+    else:
+        with pytest.raises(frame_extractor.FrameExtractionError, match="timing"):
+            retry()
+    assert prefix.stat().st_mtime_ns == stamp
+
+
+def test_synthetic_reliability_rejects_truncated_original_jpeg(tmp_path):
+    from adapters import frame_extractor, video_probe
+
+    source = synthetic_clip(tmp_path, "leading-empty")
+    paths = ProjectPaths.for_video("leading-empty", reliability=True, base_dir=str(tmp_path))
+    reported, fps = video_probe.probe(source)
+    assert project_service.extract_frames(source, paths.original, "Normal") == 60
+    damaged = Path(paths.original.frames_dir) / "frame29.jpg"
+    damaged.write_bytes(damaged.read_bytes()[:-2])
+    with pytest.raises(frame_extractor.FrameExtractionError, match="JPEG"):
+        project_service.prepare_frames(source, paths, "Reliability", reported, fps, None, None)
+    assert damaged.exists()
