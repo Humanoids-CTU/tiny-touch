@@ -18,7 +18,7 @@ from gui import content_swap, theme, window_reveal
 from resource_utils import asset_path
 from gui.zone_labels import draw_zone_labels
 from domain.templates import get_template
-from gui.template_dialog import add_custom_template_placeholder, set_tile_selected, template_diagram, template_tile
+from gui.template_dialog import set_tile_selected, template_diagram, template_tile
 from gui.widgets import RoundedCard
 
 WINDOW_SIZE = (780, 680)        # design px, scaled with theme.px
@@ -153,9 +153,8 @@ class CodingSetupWizard:
             options.pack(fill="x")
             self.photos = []
             self.template_cards = {}
-            for column in range(len(TEMPLATE_LABELS) + 1):
-                options.columnconfigure(column, weight=1, uniform="templates")
             for column, (template, label) in enumerate(TEMPLATE_LABELS.items()):
+                options.columnconfigure(column, weight=1, uniform="templates")
                 disabled = self.locked_template or (self.pose and template != POSE_TEMPLATE)
                 tile = template_tile(options)
                 tile.grid(row=0, column=column, sticky="nsew", padx=theme.px(4))
@@ -174,7 +173,6 @@ class CodingSetupWizard:
                         widget.bind("<Button-1>", lambda event, value=template: self.select_template(value))
                 caption = label
                 ttk.Radiobutton(tile.inner, text=caption, value=template, variable=self.template, command=self.highlight_template_selection, state="disabled" if disabled else "normal", style="Card.TRadiobutton").pack(pady=(theme.px(12), theme.px(4)))
-            add_custom_template_placeholder(options, self.template, len(TEMPLATE_LABELS))
             self.highlight_template_selection()
             saved_card, saved_section = self._card(self.content, "Reuse a coding configuration")
             saved_card.pack(fill="x", pady=(theme.px(16), 0))

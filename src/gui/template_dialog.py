@@ -31,20 +31,6 @@ def set_tile_selected(tile, selected):
     tile.set_border(TILE_SELECTED_BORDER if selected else TILE_BORDER)
 
 
-def add_custom_template_placeholder(parent, selection, column):
-    """Show the planned template without making it a supported project type."""
-    tile = RoundedCard(parent, shadow=False, border=TILE_BORDER, pad=theme.px(TILE_PAD), fill_height=True)
-    tile.grid(row=0, column=column, sticky="nsew", padx=theme.px(TILE_GAP))
-    ttk.Label(tile.inner, text="Coming soon", style="CardMuted.TLabel").pack(
-        expand=True, padx=theme.px(8), pady=theme.px(16),
-    )
-    ttk.Radiobutton(
-        tile.inner, text="Custom", value="custom", variable=selection, state="disabled",
-        style="Card.TRadiobutton",
-    ).pack(pady=(theme.px(12), theme.px(4)))
-    return tile
-
-
 def choose_template(parent, initial, *, center=None):
     px = theme.px
     validate_template(initial)
@@ -76,7 +62,6 @@ def choose_template(parent, initial, *, center=None):
         ttk.Label(tile.inner, image=photo, style="Card.TLabel").pack()
         ttk.Radiobutton(tile.inner, text=label, value=template, variable=selection,
                         style="Card.TRadiobutton").pack(pady=px(8))
-    add_custom_template_placeholder(options, selection, len(TEMPLATE_LABELS))
 
     def show_selection(*_args):
         for template, tile in tiles.items():
