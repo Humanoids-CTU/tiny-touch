@@ -12,6 +12,12 @@ green ring on the diagram shows where the selected channel's current touch
 started; the timelines shade that touch green from its start to its end.
 
 
+## New in 9.5.1
+
+TinyTouch now opens AVI files whose metadata counts empty slots before the
+first recorded frame. It verifies the original timestamps and still rejects
+videos with missing frames in the middle.
+
 ## New in 9.5.0
 
 - **Older projects:** Touch projects made in 9.4.0 or earlier cannot be opened in
@@ -92,7 +98,7 @@ Download TinyTouch from the
 [Releases page](https://github.com/Humanoids-CTU/tiny-touch/releases).
 
 **Windows 10/11 (64-bit):** download **windows-x64.zip**, extract it, and
-double-click **TinyTouch-v9.5.0.exe** (the version number matches your download).
+double-click **TinyTouch-v9.5.1.exe** (the version number matches your download).
 
 **Linux (Ubuntu 24.04 or newer, Intel/AMD 64-bit):** download **linux-x64.zip**
 from the 9.3.0 release (the latest with a Linux build) and extract it. Open a
